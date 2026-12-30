@@ -1,15 +1,16 @@
 # Offline PTT
 
-Jednoduchá Android aplikace push-to-talk pro telefony připojené ke stejné místní Wi-Fi. Internet není potřeba. Podrž tlačítko **PODRŽ PRO MLUVENÍ** a po uvolnění se přenos zastaví.
+Android push-to-talk app that connects nearby phones directly using Wi-Fi Direct. No router, mobile data, or internet connection is needed; Wi-Fi must be enabled on each phone. The app discovers nearby phones running Offline PTT and initiates a group connection automatically. Android may show a system connection approval prompt.
 
-## Požadavky
+## Use
 
-- Android 8.0 (API 26) nebo novější
-- Oba telefony na stejné Wi-Fi; Wi-Fi router nesmí blokovat komunikaci mezi zařízeními (například izolací klientů)
-- Povolený přístup k mikrofonu
+- Android 8.0 (API 26) or newer; Wi-Fi Direct support is required
+- Keep the app open on each phone and grant microphone and nearby-device permissions
+- Accept the Android Wi-Fi Direct connection prompt when it appears
+- Hold **PODRŽ PRO MLUVENÍ** to talk; release to stop
 
-Aplikace přenáší řeč jako UDP broadcast. V této první verzi je přenos jednosměrný vždy od právě mluvícího telefonu; při souběžném mluvení se může zvuk překrývat. Aplikace funguje při otevřené obrazovce, nepokračuje jako služba na pozadí.
+The group owner relays voice frames to other connected phones. This first version is intended for phones running the app at the same time and in range. Android keeps the radio connection local; the PTT audio is carried over a TCP connection inside the Wi-Fi Direct group.
 
-## Sestavení APK
+## Build APK
 
-Push do `main`/`master` nebo ruční spuštění workflow **Build Offline PTT APK** sestaví debug APK. Stáhneš ho v artefaktech příslušného běhu GitHub Actions.
+Push to `main`/`master` or manually run **Build Offline PTT APK**. Download the debug APK from the run's **Artifacts** section as `offline-ptt-debug-apk`.
