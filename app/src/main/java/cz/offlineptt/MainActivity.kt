@@ -12,7 +12,6 @@ import android.net.wifi.WifiManager
 import android.os.Bundle
 import android.view.Gravity
 import android.view.MotionEvent
-import android.view.View
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -21,7 +20,6 @@ import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
-import java.net.SocketException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.SecureRandom
@@ -105,18 +103,19 @@ class MainActivity : Activity() {
             var socket: DatagramSocket? = null
             var track: AudioTrack? = null
             try {
-                socket = DatagramSocket(null).apply {
+                val receiver = DatagramSocket(null).apply {
                     reuseAddress = true
                     broadcast = true
                     bind(InetSocketAddress(port))
                 }
-                receiverSocket = socket
+                socket = receiver
+                receiverSocket = receiver
                 val minBuffer = AudioTrack.getMinBufferSize(
                     sampleRate,
                     AudioFormat.CHANNEL_OUT_MONO,
                     AudioFormat.ENCODING_PCM_16BIT
                 ).coerceAtLeast(2_048)
-                track = AudioTrack.Builder()
+                val audioTrack = AudioTrack.Builder()
                     .setAudioAttributes(
                         AudioAttributes.Builder()
                             .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -133,19 +132,20 @@ class MainActivity : Activity() {
                     .setBufferSizeInBytes(minBuffer)
                     .setTransferMode(AudioTrack.MODE_STREAM)
                     .build()
-                track.play()
+                track = audioTrack
+                audioTrack.play()
 
                 val packetBytes = ByteArray(1_500)
                 while (networkRunning) {
                     val packet = DatagramPacket(packetBytes, packetBytes.size)
-                    socket.receive(packet)
+                    receiver.receive(packet)
                     if (packet.length <= headerSize) continue
                     val input = ByteBuffer.wrap(packet.data, packet.offset, packet.length).order(ByteOrder.BIG_ENDIAN)
                     if (input.int != magic) continue
                     if (input.long == deviceId) continue
                     input.int
                     val payloadSize = packet.length - headerSize
-                    track.write(packet.data, packet.offset + headerSize, payloadSize, AudioTrack.WRITE_BLOCKING)
+                    audioTrack.write(packet.data, packet.offset + headerSize, payloadSize, AudioTrack.WRITE_BLOCKING)
                 }
             } catch (error: IOException) {
                 if (networkRunning) showStatus("Síťová chyba: ${error.localizedMessage ?: "neznámá chyba"}")
@@ -178,25 +178,27 @@ class MainActivity : Activity() {
                     showStatus("Mikrofon se nepodařilo inicializovat.")
                     return@Thread
                 }
-                audioRecord = AudioRecord(
+                val capture = AudioRecord(
                     MediaRecorder.AudioSource.VOICE_COMMUNICATION,
                     sampleRate,
                     AudioFormat.CHANNEL_IN_MONO,
                     AudioFormat.ENCODING_PCM_16BIT,
                     maxOf(minBuffer, 1_280)
                 )
-                if (audioRecord.state != AudioRecord.STATE_INITIALIZED) {
+                audioRecord = capture
+                if (capture.state != AudioRecord.STATE_INITIALIZED) {
                     showStatus("Mikrofon není dostupný.")
                     return@Thread
                 }
-                recorder = audioRecord
-                audioRecord.startRecording()
-                socket = DatagramSocket().apply { broadcast = true }
+                recorder = capture
+                capture.startRecording()
+                val sender = DatagramSocket().apply { broadcast = true }
+                socket = sender
                 val destination = InetAddress.getByName("255.255.255.255")
                 val samples = ShortArray(320)
                 var sequence = 0
                 while (transmitting) {
-                    val count = audioRecord.read(samples, 0, samples.size, AudioRecord.READ_BLOCKING)
+                    val count = capture.read(samples, 0, samples.size, AudioRecord.READ_BLOCKING)
                     if (count <= 0) continue
                     val data = ByteArray(headerSize + count * 2)
                     val header = ByteBuffer.wrap(data).order(ByteOrder.BIG_ENDIAN)
@@ -206,7 +208,7 @@ class MainActivity : Activity() {
                         data[headerSize + index * 2] = sample.toByte()
                         data[headerSize + index * 2 + 1] = (sample shr 8).toByte()
                     }
-                    socket.send(DatagramPacket(data, data.size, destination, port))
+                    sender.send(DatagramPacket(data, data.size, destination, port))
                 }
             } catch (error: IOException) {
                 if (transmitting) showStatus("Odesílání selhalo: ${error.localizedMessage ?: "zkontroluj Wi-Fi"}")
