@@ -1,15 +1,16 @@
 # Offline PTT
 
-Android push-to-talk app that connects nearby phones directly using Wi-Fi Direct. No router, mobile data, or internet connection is needed; Wi-Fi must be enabled on each phone. The app discovers nearby phones running Offline PTT and initiates a group connection automatically. Android may show a system connection approval prompt.
+Android push-to-talk app with automatic Wi-Fi Aware mesh and Wi-Fi Direct fallback. Wi-Fi Aware relays compact voice frames through nearby phones for up to eight application-level hops. If Wi-Fi Aware is unavailable or no nearby Aware peer is found, the app falls back to one Wi-Fi Direct group. Wi-Fi Direct does not extend range beyond that group's radio coverage.
 
-## Use
+No router, mobile data, or internet connection is required. Wi-Fi must be enabled. Nearby devices running Offline PTT discover each other automatically; Android may ask to approve a Wi-Fi Direct connection. The app uses a persistent notification while relaying in the background. Keep the service running on phones that are acting as relays.
 
-- Android 8.0 (API 26) or newer; Wi-Fi Direct support is required
-- Keep the app open on each phone and grant microphone and nearby-device permissions
-- Accept the Android Wi-Fi Direct connection prompt when it appears
-- Hold **PODRŽ PRO MLUVENÍ** to talk; release to stop
+## Requirements and behavior
 
-The group owner relays voice frames to other connected phones. This first version is intended for phones running the app at the same time and in range. Android keeps the radio connection local; the PTT audio is carried over a TCP connection inside the Wi-Fi Direct group.
+- Android 8.0 (API 26) or newer; Wi-Fi Aware mesh requires compatible phone hardware
+- Allow microphone, nearby-device, and notification permissions
+- Keep Wi-Fi enabled; battery-saving policies from phone manufacturers may pause background discovery
+- Hold **PODRŽ PRO MLUVENÍ** to talk. The button becomes active when a peer is found.
+- Voice is compressed to 8 kHz mono μ-law for small multi-hop frames. Simultaneous speakers may overlap.
 
 ## Build APK
 

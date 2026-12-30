@@ -14,7 +14,6 @@ import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.net.wifi.aware.AttachCallback
-import android.net.wifi.aware.DiscoverySession
 import android.net.wifi.aware.DiscoverySessionCallback
 import android.net.wifi.aware.PeerHandle
 import android.net.wifi.aware.PublishConfig
@@ -48,10 +47,11 @@ class MeshService : Service() {
         private const val TTL_OFFSET = 16
         private const val MAX_HOPS = 8
         private const val ACTION_STOP = "cz.offlineptt.STOP_RELAY"
-        private const val FOREGROUND_TYPE_CONNECTED = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
-        private const val FOREGROUND_TYPE_MICROPHONE = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        private const val TYPE_CONNECTED = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+        private const val TYPE_MICROPHONE = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
     }
 
+    private enum class TransportMode { NONE, AWARE, DIRECT }
     private data class FrameKey(val sender: Long, val sequence: Int)
 
     inner class LocalBinder : Binder() {
@@ -69,10 +69,15 @@ class MeshService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val callbackThread = HandlerThread("ptt-aware-callbacks")
     private lateinit var callbackHandler: Handler
+    private val fallbackToDirect = Runnable {
+        if (running && mode == TransportMode.AWARE && peerHandles.isEmpty()) startDirectMode()
+    }
     private var awareManager: WifiAwareManager? = null
     private var awareSession: WifiAwareSession? = null
     private var publishSession: PublishDiscoverySession? = null
     @Volatile private var subscribeSession: SubscribeDiscoverySession? = null
+    @Volatile private var directTransport: WifiDirectTransport? = null
+    @Volatile private var mode = TransportMode.NONE
     @Volatile private var running = false
     @Volatile private var transmitting = false
     @Volatile private var ready = false
@@ -97,7 +102,7 @@ class MeshService : Service() {
         }
         if (!running) {
             running = true
-            promoteForeground(FOREGROUND_TYPE_CONNECTED)
+            promoteForeground(TYPE_CONNECTED)
             startAware()
         }
         return START_STICKY
@@ -114,14 +119,16 @@ class MeshService : Service() {
     private fun startAware() {
         val manager = getSystemService(WifiAwareManager::class.java)
         if (manager == null || !manager.isAvailable) {
-            setStatus("Tento telefon nepodporuje nebo nemá zapnuté Wi-Fi Aware.", false)
+            startDirectMode()
             return
         }
+        mode = TransportMode.AWARE
         awareManager = manager
+        mainHandler.postDelayed(fallbackToDirect, 20_000)
         try {
             manager.attach(object : AttachCallback() {
                 override fun onAttached(session: WifiAwareSession) {
-                    if (!running) {
+                    if (!running || mode != TransportMode.AWARE) {
                         session.close()
                         return
                     }
@@ -130,16 +137,17 @@ class MeshService : Service() {
                 }
 
                 override fun onAttachFailed() {
-                    setStatus("Wi-Fi Aware se nepodařilo spustit.", false)
+                    startDirectMode()
                 }
             }, callbackHandler)
-        } catch (error: SecurityException) {
-            setStatus("Chybí oprávnění pro zařízení v okolí.", false)
+        } catch (_: SecurityException) {
+            startDirectMode()
         }
     }
 
     @SuppressLint("MissingPermission")
     private fun startDiscovery(session: WifiAwareSession) {
+        if (mode != TransportMode.AWARE) return
         try {
             session.publish(
                 PublishConfig.Builder()
@@ -148,13 +156,9 @@ class MeshService : Service() {
                     .build(),
                 object : DiscoverySessionCallback() {
                     override fun onPublishStarted(session: PublishDiscoverySession) {
-                        publishSession = session
-                        updatePeerStatus()
+                        if (mode == TransportMode.AWARE) publishSession = session else session.close()
                     }
-
-                    override fun onSessionConfigFailed() {
-                        setStatus("Wi-Fi Aware publish se nepodařilo spustit.", false)
-                    }
+                    override fun onSessionConfigFailed() { startDirectMode() }
                 },
                 callbackHandler
             )
@@ -162,62 +166,93 @@ class MeshService : Service() {
                 SubscribeConfig.Builder().setServiceName(SERVICE_NAME).build(),
                 object : DiscoverySessionCallback() {
                     override fun onSubscribeStarted(session: SubscribeDiscoverySession) {
-                        subscribeSession = session
-                        updatePeerStatus()
+                        if (mode == TransportMode.AWARE) {
+                            subscribeSession = session
+                            updateAwareStatus()
+                        } else session.close()
                     }
-
-                    override fun onSessionConfigFailed() {
-                        setStatus("Wi-Fi Aware hledání se nepodařilo spustit.", false)
-                    }
-
+                    override fun onSessionConfigFailed() { startDirectMode() }
                     override fun onServiceDiscovered(
                         peerHandle: PeerHandle,
                         serviceSpecificInfo: ByteArray,
                         matchFilter: List<ByteArray>
                     ) {
+                        if (mode != TransportMode.AWARE) return
                         val peerId = String(serviceSpecificInfo, Charsets.UTF_8)
                         if (peerId != String(this@MeshService.serviceInfo, Charsets.UTF_8)) {
                             peerHandles[peerHandle.peerId] = peerHandle
-                            updatePeerStatus()
+                            mainHandler.removeCallbacks(fallbackToDirect)
+                            updateAwareStatus()
                         }
                     }
-
                     override fun onServiceLost(peerHandle: PeerHandle, reason: Int) {
                         peerHandles.remove(peerHandle.peerId)
-                        updatePeerStatus()
+                        updateAwareStatus()
+                        if (peerHandles.isEmpty()) mainHandler.postDelayed(fallbackToDirect, 20_000)
                     }
-
                     override fun onMessageReceived(peerHandle: PeerHandle, message: ByteArray) {
-                        receiveFrame(peerHandle.peerId, message)
+                        receiveFrame(message, "aware:${peerHandle.peerId}", relay = true)
                     }
                 },
                 callbackHandler
             )
-            setStatus("Hledám blízké telefony. Relé běží i se zhasnutou obrazovkou.", false)
-        } catch (error: SecurityException) {
-            setStatus("Chybí oprávnění pro Wi-Fi Aware.", false)
+            setStatus("Wi-Fi Aware mesh: hledám blízké telefony…", false)
+        } catch (_: SecurityException) {
+            startDirectMode()
         }
     }
 
-    private fun updatePeerStatus() {
+    private fun updateAwareStatus() {
         val count = peerHandles.size
-        val isReady = count > 0
-        val message = if (isReady) {
-            "Připojeno sousedních telefonů: $count. Hlas se automaticky předává dál."
-        } else {
-            "Hledám blízké telefony. Nech relé zapnuté."
+        setStatus(
+            if (count > 0) "Wi-Fi Aware mesh: $count sousedních telefonů; hlas se předává až ${MAX_HOPS} skoků."
+            else "Wi-Fi Aware mesh: hledám sousední telefony…",
+            count > 0
+        )
+    }
+
+    private fun startDirectMode() {
+        if (!running || mode == TransportMode.DIRECT) return
+        mainHandler.removeCallbacks(fallbackToDirect)
+        mode = TransportMode.DIRECT
+        publishSession?.close()
+        subscribeSession?.close()
+        awareSession?.close()
+        publishSession = null
+        subscribeSession = null
+        awareSession = null
+        peerHandles.clear()
+        directTransport?.stop()
+        directTransport = WifiDirectTransport(this, object : WifiDirectTransport.Listener {
+            override fun onFrame(frame: ByteArray, source: String, shouldRelay: Boolean) {
+                receiveFrame(frame, source, shouldRelay)
+            }
+            override fun onStatus(message: String, connectedPeers: Int) {
+                setStatus(message, connectedPeers > 0)
+            }
+        }).also { it.start() }
+    }
+
+    private fun sendToPeers(frame: ByteArray, excludedPeer: String?) {
+        when (mode) {
+            TransportMode.AWARE -> {
+                val session = subscribeSession ?: return
+                peerHandles.entries.forEach { (peerId, handle) ->
+                    if ("aware:$peerId" != excludedPeer) {
+                        try {
+                            session.sendMessage(handle, messageIds.incrementAndGet(), frame, 0)
+                        } catch (_: IllegalStateException) {
+                            updateAwareStatus()
+                        }
+                    }
+                }
+            }
+            TransportMode.DIRECT -> directTransport?.send(frame, excludedPeer)
+            TransportMode.NONE -> Unit
         }
-        setStatus(message, isReady)
     }
 
-    private fun setStatus(message: String, isReady: Boolean) {
-        statusText = message
-        ready = isReady
-        if (running) updateNotification(message)
-        mainHandler.post { statusListener?.invoke(message, isReady) }
-    }
-
-    private fun receiveFrame(sourcePeer: Int, frame: ByteArray) {
+    private fun receiveFrame(frame: ByteArray, source: String, relay: Boolean) {
         if (frame.size != HEADER_SIZE + FRAME_SAMPLES) return
         val header = ByteBuffer.wrap(frame).order(ByteOrder.BIG_ENDIAN)
         if (header.int != MAGIC) return
@@ -231,23 +266,10 @@ class MeshService : Service() {
             seenFrames[key] = Unit
         }
         playFrame(frame, HEADER_SIZE)
-        if (ttl > 0) {
+        if (relay && ttl > 0) {
             val forwarded = frame.copyOf()
             forwarded[TTL_OFFSET] = (ttl - 1).toByte()
-            sendToPeers(forwarded, sourcePeer)
-        }
-    }
-
-    private fun sendToPeers(frame: ByteArray, excludedPeer: Int?) {
-        val session = subscribeSession ?: return
-        peerHandles.entries.forEach { (peerId, handle) ->
-            if (peerId != excludedPeer) {
-                try {
-                    session.sendMessage(handle, messageIds.incrementAndGet(), frame, 0)
-                } catch (error: IllegalStateException) {
-                    setStatus("Wi-Fi Aware relé se odpojilo.", false)
-                }
-            }
+            sendToPeers(forwarded, source)
         }
     }
 
@@ -288,7 +310,7 @@ class MeshService : Service() {
     fun startTalking() {
         if (!ready || transmitting) return
         transmitting = true
-        promoteForeground(FOREGROUND_TYPE_CONNECTED or FOREGROUND_TYPE_MICROPHONE)
+        promoteForeground(TYPE_CONNECTED or TYPE_MICROPHONE)
         setStatus("Mluvíš. Pusť tlačítko pro ukončení.", true)
         Thread({
             var capture: AudioRecord? = null
@@ -324,15 +346,15 @@ class MeshService : Service() {
                         break
                     }
                     if (count == 0) continue
-                    val frame = ByteBuffer.allocate(HEADER_SIZE + count).order(ByteOrder.BIG_ENDIAN)
+                    val buffer = ByteBuffer.allocate(HEADER_SIZE + count).order(ByteOrder.BIG_ENDIAN)
                         .putInt(MAGIC)
                         .putLong(deviceId)
                         .putInt(sequence++)
                         .put(MAX_HOPS.toByte())
-                    for (index in 0 until count) frame.put(linearToMuLaw(samples[index]))
-                    sendToPeers(frame.array(), null)
+                    for (index in 0 until count) buffer.put(linearToMuLaw(samples[index]))
+                    sendToPeers(buffer.array(), null)
                 }
-            } catch (error: SecurityException) {
+            } catch (_: SecurityException) {
                 setStatus("Aplikace nemá oprávnění k mikrofonu.", ready)
             } finally {
                 transmitting = false
@@ -341,8 +363,8 @@ class MeshService : Service() {
                     if (it.recordingState == AudioRecord.RECORDSTATE_RECORDING) it.stop()
                     it.release()
                 }
-                promoteForeground(FOREGROUND_TYPE_CONNECTED)
-                updatePeerStatus()
+                promoteForeground(TYPE_CONNECTED)
+                if (mode == TransportMode.AWARE) updateAwareStatus()
             }
         }, "ptt-microphone").start()
     }
@@ -358,9 +380,10 @@ class MeshService : Service() {
         }
         running = false
         transmitting = false
-        audioRecord?.let {
-            if (it.recordingState == AudioRecord.RECORDSTATE_RECORDING) it.stop()
-        }
+        mainHandler.removeCallbacks(fallbackToDirect)
+        audioRecord?.let { if (it.recordingState == AudioRecord.RECORDSTATE_RECORDING) it.stop() }
+        directTransport?.stop()
+        directTransport = null
         publishSession?.close()
         subscribeSession?.close()
         awareSession?.close()
@@ -380,16 +403,22 @@ class MeshService : Service() {
         stopSelf()
     }
 
+    private fun setStatus(message: String, isReady: Boolean) {
+        statusText = message
+        ready = isReady
+        if (running) updateNotification(message)
+        mainHandler.post { statusListener?.invoke(message, isReady) }
+    }
+
     private fun linearToMuLaw(sample: Short): Byte {
         val bias = 0x84
-        val clip = 32_635
         var pcm = sample.toInt()
         val mask = if (pcm < 0) 0x7f else 0xff
         if (pcm < 0) pcm = -pcm
-        pcm = (pcm + bias).coerceAtMost(clip)
+        pcm = (pcm + bias).coerceAtMost(32_635)
         var exponent = 7
         var exponentMask = 0x4000
-        while (exponent > 0 && pcm and exponentMask == 0) {
+        while (exponent > 0 && (pcm and exponentMask) == 0) {
             exponent--
             exponentMask = exponentMask shr 1
         }
@@ -416,15 +445,11 @@ class MeshService : Service() {
 
     private fun promoteForeground(type: Int) {
         val openApp = PendingIntent.getActivity(
-            this,
-            0,
-            Intent(this, MainActivity::class.java),
+            this, 0, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         val stop = PendingIntent.getService(
-            this,
-            1,
-            Intent(this, MeshService::class.java).setAction(ACTION_STOP),
+            this, 1, Intent(this, MeshService::class.java).setAction(ACTION_STOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         val notification = Notification.Builder(this, CHANNEL_ID)
@@ -435,11 +460,8 @@ class MeshService : Service() {
             .setOngoing(true)
             .addAction(Notification.Action.Builder(null, "Ukončit", stop).build())
             .build()
-        if (Build.VERSION.SDK_INT >= 29) {
-            startForeground(NOTIFICATION_ID, notification, type)
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
-        }
+        if (Build.VERSION.SDK_INT >= 29) startForeground(NOTIFICATION_ID, notification, type)
+        else startForeground(NOTIFICATION_ID, notification)
     }
 
     private fun updateNotification(message: String) {
@@ -456,6 +478,7 @@ class MeshService : Service() {
         if (running) {
             running = false
             transmitting = false
+            directTransport?.stop()
             publishSession?.close()
             subscribeSession?.close()
             awareSession?.close()
